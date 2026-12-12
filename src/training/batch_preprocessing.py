@@ -232,7 +232,26 @@ def _coords_to_rgb(coords, num_atoms, *, normalize=True, global_radius=None):
     return packed.reshape(len(coords), TARGET_SIZE, TARGET_SIZE, 3).permute(0, 3, 1, 2).contiguous()
 
 
-def prepare_model_batch(batch, device, scramble=False, log_every_steps=0, seed=None, *, normalize=True, global_radius=None):
+def _coords_to_rgb_legacy(coords, num_atoms):
+    """Reproduce the previous per-frame, per-channel min/max RGB encoding."""
+    batch_size, current_len, _ = coords.shape
+    out = torch.zeros((batch_size, TARGET_PIXELS, 3), dtype=coords.dtype, device=coords.device)
+    copy_len = min(current_len, TARGET_PIXELS)
+    out[:, :copy_len, :] = coords[:, :copy_len, :]
+
+    n_real = num_atoms.to(device=coords.device, dtype=torch.long).clamp(min=1, max=copy_len)
+    pixel_idx = torch.arange(TARGET_PIXELS, device=coords.device).unsqueeze(0)
+    valid_mask = (pixel_idx < n_real.unsqueeze(1)).unsqueeze(-1)
+    finfo = torch.finfo(out.dtype)
+    coords_min = torch.where(valid_mask, out, torch.full_like(out, finfo.max)).min(dim=1).values
+    coords_max = torch.where(valid_mask, out, torch.full_like(out, finfo.min)).max(dim=1).values
+    coords_range = (coords_max - coords_min).clamp_min(1e-8)
+    out = (out - coords_min.unsqueeze(1)) / coords_range.unsqueeze(1)
+    out = torch.where(valid_mask, out, torch.zeros_like(out))
+    return out.view(batch_size, TARGET_SIZE, TARGET_SIZE, 3).permute(0, 3, 1, 2).contiguous()
+
+
+def prepare_model_batch(batch, device, scramble=False, log_every_steps=0, seed=None, *, normalize=True, global_radius=None, legacy_rgb_normalization=False):
     """Prepare one collated batch for image models.
 
     Returns ``(images, labels)`` where images have shape ``[B, 3, 168, 168]``.
@@ -265,12 +284,20 @@ def prepare_model_batch(batch, device, scramble=False, log_every_steps=0, seed=N
     
     # Step 5: Scramble (if enabled)
     t0 = time.time()
-    coords = _position_coordinates(coords, num_atoms, scramble, seed)
+    if legacy_rgb_normalization:
+        # Previously, the image path did not center frames before scrambling.
+        if scramble:
+            _scramble_in_place(coords, num_atoms, seed=seed)
+    else:
+        coords = _position_coordinates(coords, num_atoms, scramble, seed)
     timings['scramble'] = time.time() - t0
     
     # Step 6: Convert to RGB images
     t0 = time.time()
-    images = _coords_to_rgb(coords, num_atoms, normalize=normalize, global_radius=global_radius)
+    if legacy_rgb_normalization:
+        images = _coords_to_rgb_legacy(coords, num_atoms)
+    else:
+        images = _coords_to_rgb(coords, num_atoms, normalize=normalize, global_radius=global_radius)
     timings['coords_to_rgb'] = time.time() - t0
     
     # Print timing every N calls (e.g., every 10 batches)

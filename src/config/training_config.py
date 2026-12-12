@@ -84,11 +84,14 @@ class TrainingConfig:
     # Apply isotropic scaling after positioning to model inputs.
     normalize: bool = True
     global_radius: float | None = None
+    legacy_rgb_normalization: bool = False
 
     # Randomly rotate and translate training frames.
     scramble: bool = True
 
     def configure_batch_preparation(self, prepare_batch):
+        if self.legacy_rgb_normalization:
+            return partial(prepare_batch, legacy_rgb_normalization=True)
         return partial(prepare_batch, normalize=self.normalize, global_radius=self.global_radius)
 
     def save(self, path):
