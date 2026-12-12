@@ -119,7 +119,7 @@ def train_model(config: TrainingConfig, model_name: str, *, validation_only=Fals
                     config, dotenv_manager=dotenv_manager, splits=["train", "val"] if validation_only else None,
                 )
                 device = get_device()
-                if config.normalize and config.global_radius is None:
+                if config.normalize and not config.legacy_rgb_normalization and config.global_radius is None:
                     config.global_radius = training_radius(dataloaders["train"], device)
                     logger.info(f"Training radius = {config.global_radius}")
                 config.save(run_dir)
