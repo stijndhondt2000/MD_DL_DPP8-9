@@ -1,10 +1,10 @@
-"""Summarize stored XYZ coordinates across available train, val and test shards."""
+"""Fit XYZ normalization statistics using only training shards."""
 
 import argparse
 import json
 from pathlib import Path
 
-from .xyz import compute_statistics
+from .calculate_stats import compute_statistics
 
 
 def main():
