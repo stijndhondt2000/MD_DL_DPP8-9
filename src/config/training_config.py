@@ -65,7 +65,6 @@ class TrainingConfig:
     # Optional scheduler factory/callable.
     scheduler: Callable = None
 
-
     # Fraction of each split to use when < 1.0.
     dataset_size: float = 1.0
     # Optional cap on validation batches per evaluation.
@@ -79,21 +78,21 @@ class TrainingConfig:
     # CPU workers used by dataset processing/DataLoader. Derived from GPULAB_CPUS_RESERVED when available.
     num_cpus:int = field(default_factory=calculate_num_cpus)
 
-    
-
+    # Training supplies the XYZ statistics used by every split.
     normalize: bool = True
     channel_stats: dict | None = None
+
+    # Scrambling always combines rotation and translation.
     scramble: bool = True
     scramble_eval: bool = True
-    rotate: bool = True
-    translate: bool = True
     seed: int | None = None
 
     def configure_batch_preparation(self, prepare_batch):
         if self.normalize and self.channel_stats is None:
             raise ValueError("Missing training XYZ statistics. Use a checkpoint trained with DNN normalization.")
-        return partial(prepare_batch, rotate=self.rotate, translate=self.translate,
-                       channel_stats=self.channel_stats if self.normalize else None)
+
+        # Bind the shared preprocessing settings. Each caller still selects its scrambling policy.
+        return partial(prepare_batch, channel_stats=self.channel_stats if self.normalize else None)
 
     def save(self, path):
         torch.save(asdict(self), os.path.join(path, "training_config.pt"))
@@ -102,9 +101,9 @@ class TrainingConfig:
             d = asdict(self)
             d = {k: (str(v) if not isinstance(v, (int, float, str, dict, list, type(None))) else v) for k, v in d.items()}
             json.dump(d, f, indent=4)
+
     def reset_cpus(self):
         self.num_cpus = calculate_num_cpus()
-
 
     @classmethod
     def load(cls, json_path):
@@ -142,6 +141,7 @@ class TrainingConfig:
         for key in ("model_class", "criterion", "optimizer", "scheduler"):
             if key in data:
                 data[key] = resolve_class(data[key])
+
         # Keep only fields supported by the current TrainingConfig.
         valid_fields = {f.name for f in fields(cls)}
         data = {k: v for k, v in data.items() if k in valid_fields}
