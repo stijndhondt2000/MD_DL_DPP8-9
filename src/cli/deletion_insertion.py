@@ -16,7 +16,8 @@ from safetensors import safe_open
 from src.cli.run_interpretability import ROOT, SAMPLE_FIELDS
 from src.interpretability import layer_randomization as ir
 from src.interpretability.deletion_insertion import STEPS, evaluate
-from src.interpretability.results import save_rows
+from src.interpretability.rgb_baseline import BASELINE_METHODS, RGBBaseline, add_baseline_options, frame_seed
+from src.interpretability.results import load_map_image, save_rows
 from src.interpretability.sanity_config import DEFAULT_IG_STEPS, METHODS
 from src.training.batch_preprocessing import (
     REFERENCE_TRANSLATION_RADIUS, compute_training_channel_stats, generate_shard_scramble_targets,
@@ -111,7 +112,7 @@ def saved_samples(directory, methods):
             sample = {key: json.loads(value) for key, value in f.metadata().items()}
             for key in ('label', 'num_atoms', 'source_index', 'index_in_file', 'normalize'):
                 sample[key] = f.get_tensor(key).item()
-            sample['images'] = f.get_tensor('images')
+            sample['images'] = load_map_image(f)
 
             # A saved map may explain a misclassification. Recompute it for the true
             # class below if the original target differs from the frame label.
@@ -123,22 +124,17 @@ def saved_samples(directory, methods):
         yield sample, maps
 
 
-def frame_seed(sample, seed):
-    """Keep the same permutation when a run is split across jobs."""
-    # The source index stays fixed even when a job processes only part of the split.
-    key = f"{seed}:{sample['source_shard']}:{sample['source_index']}"
-    return int.from_bytes(hashlib.blake2b(key.encode(), digest_size=8).digest(), 'big')
-
-
-def score_sample(model, sample, maps, methods, mean, args):
+def score_sample(model, sample, maps, methods, mean, args, sampler=None):
     # Step 1: Fix the target to the ground truth, even when the model predicts another class.
     image = sample['images'].to(args.device)
     target = sample['label']
 
     # Step 2: Reuse matching maps and compute the missing ones. Random needs only an order.
     missing = [method for method in methods if method != 'random' and method not in maps]
+    baseline = sampler.baseline(sample, image.device) if BASELINE_METHODS.intersection(missing) else None
     explanation = ir.explain(
         model, image, target, methods=missing, steps=args.steps,
+        baseline=baseline,
         ig_batch_size=args.ig_batch_size, perturbations=args.perturbations,
     )
     attributions = {**maps, **{name: explanation.maps[name] for name in missing}}
@@ -181,6 +177,8 @@ def main(argv=None):
     parser.add_argument('--output-dir', type=Path)
     parser.add_argument('--plot', action='store_true', help='Save a deletion/insertion PNG per method')
 
+    add_baseline_options(parser)
+    parser.set_defaults(baseline_seed=None)
     args = parser.parse_args(argv)
     methods = tuple(dict.fromkeys(args.methods))
 
@@ -192,6 +190,22 @@ def main(argv=None):
             parser.error('Saved maps already follow the shard selection of their original run')
 
         settings = json.loads((args.maps_dir.parent / 'sanity_checks/settings.json').read_text())
+        # Older runs used zero IG even when their occlusion maps used a histogram.
+        # Recompute any maps whose baseline differs from the requested protocol.
+        reusable = set(methods) - {'random'}
+        saved_path = settings.get('rgb_histogram') or settings.get('occlusion_histogram')
+        saved_seed = settings.get('baseline_seed') if settings.get('rgb_histogram') else settings.get('occlusion_seed')
+        if args.rgb_histogram or args.baseline_seed is not None:
+            reusable -= BASELINE_METHODS
+            args.rgb_histogram = args.rgb_histogram or saved_path
+        else:
+            args.rgb_histogram = saved_path
+            if settings.get('baseline') != 'rgb_histogram':
+                reusable.discard('integrated_gradients')
+                if not saved_path:
+                    reusable.discard('occlusion')
+        if args.baseline_seed is None:
+            args.baseline_seed = saved_seed
         source = settings['provenance']
         checkpoint = Path(source['checkpoint'])
         if args.checkpoint and args.checkpoint.resolve() != checkpoint.resolve():
@@ -200,11 +214,11 @@ def main(argv=None):
         args.checkpoint = checkpoint
         args.split = source['split']
         args.steps = settings['steps']
-        samples = saved_samples(args.maps_dir, [name for name in methods if name != 'random'])
+        samples = saved_samples(args.maps_dir, reusable)
     elif not args.checkpoint:
         parser.error('Provide --checkpoint or --maps-dir')
 
-    # Step 2: Standardized inputs have a zero baseline. Otherwise we need raw
+    # Step 2: Deletion/insertion curves use the training mean. Otherwise we need raw
     # training shards even when evaluating previously saved maps.
     config = json.loads(args.checkpoint.with_name('training_config.json').read_text())
     normalize = config.get('normalize', True)
@@ -238,6 +252,15 @@ def main(argv=None):
         mean = training_mean(args.input_dir, config)
     model = ir.load_model(args.checkpoint, args.device)
 
+    sampler = None
+    if BASELINE_METHODS.intersection(methods):
+        if scaling != 'channel_stats':
+            parser.error('RGB histogram attribution requires standardized coordinates')
+        if args.baseline_seed is None:
+            args.baseline_seed = ir.DEFAULT_SEED
+        sampler = RGBBaseline(args.rgb_histogram, args.baseline_seed, model)
+        args.rgb_histogram = sampler.path
+
     # Step 3: Record the protocol before writing the first result.
     output = args.output_dir or ROOT / 'output/deletion_insertion' / f'{datetime.now():%Y%m%d-%H%M%S-%f}'
     output.mkdir(parents=True, exist_ok=False)
@@ -254,7 +277,7 @@ def main(argv=None):
         if bool(sample['normalize']) != config.get('normalize', True):
             raise ValueError('Input normalization does not match the checkpoint')
 
-        rows = score_sample(model, sample, maps, methods, mean, args)
+        rows = score_sample(model, sample, maps, methods, mean, args, sampler)
         save_rows(output / f'sample_{i:08d}.safetensors', rows)
 
         # The curves are on disk. Only the two AUC sums per method need to persist.
